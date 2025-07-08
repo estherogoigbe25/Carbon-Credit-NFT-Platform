@@ -11,6 +11,13 @@
 (define-constant err-not-verified (err u107))
 (define-constant err-invalid-amount (err u108))
 
+(define-constant err-escrow-not-found (err u109))
+(define-constant err-escrow-expired (err u110))
+(define-constant err-escrow-not-expired (err u111))
+(define-constant err-escrow-already-released (err u112))
+
+(define-data-var escrow-id-nonce uint u1)
+
 (define-data-var token-id-nonce uint u1)
 (define-data-var platform-fee uint u250)
 
@@ -240,3 +247,86 @@
     (match token-info
       info (ok (get retired info))
       (ok false))))
+
+
+(define-map escrow-deposits uint
+  {
+    buyer: principal,
+    seller: principal,
+    token-id: uint,
+    amount: uint,
+    deposit-block: uint,
+    expiry-block: uint,
+    released: bool,
+    refunded: bool
+  })
+
+(define-public (create-escrow-deposit (seller principal) (token-id uint) (amount uint) (duration-blocks uint))
+  (let 
+    (
+      (escrow-id (var-get escrow-id-nonce))
+      (current-block stacks-block-height)
+      (expiry-block (+ current-block duration-blocks))
+    )
+    (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (> duration-blocks u0) err-invalid-amount)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (map-set escrow-deposits escrow-id
+      {
+        buyer: tx-sender,
+        seller: seller,
+        token-id: token-id,
+        amount: amount,
+        deposit-block: current-block,
+        expiry-block: expiry-block,
+        released: false,
+        refunded: false
+      })
+    (var-set escrow-id-nonce (+ escrow-id u1))
+    (ok escrow-id)))
+
+(define-public (release-escrow (escrow-id uint))
+  (let ((deposit (unwrap! (map-get? escrow-deposits escrow-id) err-escrow-not-found)))
+    (asserts! (is-eq tx-sender (get seller deposit)) err-not-token-owner)
+    (asserts! (not (get released deposit)) err-escrow-already-released)
+    (asserts! (not (get refunded deposit)) err-escrow-already-released)
+    (asserts! (<= stacks-block-height (get expiry-block deposit)) err-escrow-expired)
+    (try! (as-contract (stx-transfer? (get amount deposit) tx-sender (get seller deposit))))
+    (map-set escrow-deposits escrow-id (merge deposit { released: true }))
+    (ok true)))
+
+(define-public (refund-escrow (escrow-id uint))
+  (let ((deposit (unwrap! (map-get? escrow-deposits escrow-id) err-escrow-not-found)))
+    (asserts! (is-eq tx-sender (get buyer deposit)) err-not-token-owner)
+    (asserts! (not (get released deposit)) err-escrow-already-released)
+    (asserts! (not (get refunded deposit)) err-escrow-already-released)
+    (asserts! (> stacks-block-height (get expiry-block deposit)) err-escrow-not-expired)
+    (try! (as-contract (stx-transfer? (get amount deposit) tx-sender (get buyer deposit))))
+    (map-set escrow-deposits escrow-id (merge deposit { refunded: true }))
+    (ok true)))
+
+(define-public (complete-escrow-purchase (escrow-id uint))
+  (let ((deposit (unwrap! (map-get? escrow-deposits escrow-id) err-escrow-not-found)))
+    (asserts! (is-eq tx-sender (get seller deposit)) err-not-token-owner)
+    (asserts! (not (get released deposit)) err-escrow-already-released)
+    (asserts! (not (get refunded deposit)) err-escrow-already-released)
+    (asserts! (<= stacks-block-height (get expiry-block deposit)) err-escrow-expired)
+    (try! (nft-transfer? carbon-credit (get token-id deposit) tx-sender (get buyer deposit)))
+    (try! (as-contract (stx-transfer? (get amount deposit) tx-sender (get seller deposit))))
+    (map-set escrow-deposits escrow-id (merge deposit { released: true }))
+    (ok true)))
+
+(define-read-only (get-escrow-deposit (escrow-id uint))
+  (map-get? escrow-deposits escrow-id))
+
+(define-read-only (get-escrow-status (escrow-id uint))
+  (let ((deposit (map-get? escrow-deposits escrow-id)))
+    (match deposit
+      info (ok {
+        active: (and (not (get released info)) (not (get refunded info))),
+        expired: (> stacks-block-height (get expiry-block info)),
+        blocks-remaining: (if (> (get expiry-block info) stacks-block-height)
+                           (- (get expiry-block info) stacks-block-height)
+                           u0)
+      })
+      (err u404))))
