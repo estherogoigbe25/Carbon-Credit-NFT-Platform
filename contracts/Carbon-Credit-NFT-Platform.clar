@@ -330,3 +330,107 @@
                            u0)
       })
       (err u404))))
+
+
+(define-map credit-purchase-history 
+  { owner: principal, token-id: uint }
+  {
+    purchase-price: uint,
+    purchase-block: uint,
+    current-market-price: uint,
+    last-price-update: uint
+  })
+
+(define-map portfolio-snapshots principal
+  {
+    total-credits: uint,
+    total-value: uint,
+    snapshot-block: uint,
+    avg-purchase-price: uint
+  })
+
+(define-public (record-credit-purchase (token-id uint) (purchase-price uint))
+  (let ((token-owner (unwrap! (nft-get-owner? carbon-credit token-id) (err u404))))
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (ok (map-set credit-purchase-history 
+      { owner: tx-sender, token-id: token-id }
+      {
+        purchase-price: purchase-price,
+        purchase-block: stacks-block-height,
+        current-market-price: purchase-price,
+        last-price-update: stacks-block-height
+      }))))
+
+(define-public (update-market-price (token-id uint) (new-price uint))
+  (let ((token-info (unwrap! (map-get? token-metadata token-id) (err u404))))
+    (asserts! (is-verified-verifier tx-sender) err-invalid-verifier)
+    (asserts! (> new-price u0) err-invalid-amount)
+    (let ((token-owner (unwrap! (nft-get-owner? carbon-credit token-id) (err u404))))
+      (let ((existing-record (map-get? credit-purchase-history { owner: token-owner, token-id: token-id })))
+        (match existing-record
+          record (begin
+            (map-set credit-purchase-history 
+              { owner: token-owner, token-id: token-id }
+              (merge record { current-market-price: new-price, last-price-update: stacks-block-height }))
+            (ok true))
+          (ok false))))))
+
+(define-public (create-portfolio-snapshot)
+  (let ((owned-credits (get-company-owned-credits tx-sender)))
+    (begin
+      (map-set portfolio-snapshots tx-sender
+        {
+          total-credits: (get total-credits owned-credits),
+          total-value: (get total-value owned-credits),
+          snapshot-block: stacks-block-height,
+          avg-purchase-price: (if (> (get total-credits owned-credits) u0)
+            (/ (get total-value owned-credits) (get total-credits owned-credits))
+            u0)
+        })
+      (ok true))))
+
+(define-read-only (get-company-owned-credits (company principal))
+  (let ((company-profile (map-get? company-profiles company)))
+    (match company-profile
+      profile (let ((portfolio-result (calculate-portfolio-value company)))
+        {
+          total-credits: (get total-purchased profile),
+          total-value: (get total-value portfolio-result),
+          retired-credits: (get total-retired profile)
+        })
+      { total-credits: u0, total-value: u0, retired-credits: u0 })))
+
+(define-read-only (calculate-portfolio-value (owner principal))
+  (fold portfolio-value-accumulator (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20) 
+    { owner: owner, total-value: u0 }))
+
+(define-read-only (portfolio-value-accumulator (token-id uint) (acc { owner: principal, total-value: uint }))
+  (let ((token-owner-opt (nft-get-owner? carbon-credit token-id)))
+    (match token-owner-opt
+      token-owner 
+        (if (is-eq token-owner (get owner acc))
+          (let ((purchase-record (map-get? credit-purchase-history { owner: token-owner, token-id: token-id })))
+            (match purchase-record
+              record { owner: (get owner acc), total-value: (+ (get total-value acc) (get current-market-price record)) }
+              acc))
+          acc)
+      acc)))
+
+(define-read-only (get-credit-performance (token-id uint))
+  (let ((token-owner (nft-get-owner? carbon-credit token-id)))
+    (match token-owner
+      owner (let ((purchase-record (map-get? credit-purchase-history { owner: owner, token-id: token-id })))
+        (match purchase-record
+          record (ok {
+            purchase-price: (get purchase-price record),
+            current-price: (get current-market-price record),
+            performance: (if (> (get current-market-price record) (get purchase-price record))
+              (/ (* (- (get current-market-price record) (get purchase-price record)) u10000) (get purchase-price record))
+              u0),
+            blocks-held: (- stacks-block-height (get purchase-block record))
+          })
+          (err u404)))
+      (err u404))))
+
+(define-read-only (get-portfolio-snapshot (company principal))
+  (map-get? portfolio-snapshots company))
